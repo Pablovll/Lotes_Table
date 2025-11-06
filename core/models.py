@@ -25,8 +25,8 @@ class TableResult:
 
 @dataclass
 class AnalysisConfig:
-    time_threshold_minutes: int = 10
-    expected_frequency_minutes: int = 5
+    time_threshold_minutes: int 
+    expected_frequency_minutes: int 
     time_column: str = "TimeString"
 
 @dataclass

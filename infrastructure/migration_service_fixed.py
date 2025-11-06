@@ -119,13 +119,22 @@ class MigrationService(IMigrationService):
         return results
     
     def create_indexes_on_timestring(self) -> Dict[str, bool]:
-        """Create indexes on TimeString columns for better performance"""
+        """Create indexes on TimeString columns with robust error handling"""
         results = {}
         tables = self.get_tables_with_timestring()
         
         for table_name in tables:
             try:
-                # Check if index already exists
+                print(f"🔍 Analyzing {table_name} for indexing...")
+                
+                # Step 1: Check table health before indexing
+                health_check = self._check_table_health(table_name)
+                if not health_check["healthy"]:
+                    print(f"⚠️ Skipping {table_name}: {health_check['reason']}")
+                    results[table_name] = False
+                    continue
+                
+                # Step 2: Check if index already exists
                 with self.db_connection.engine.connect() as conn:
                     result = conn.execute(text(f"""
                         SELECT COUNT(*) 
@@ -133,61 +142,166 @@ class MigrationService(IMigrationService):
                         WHERE object_id = OBJECT_ID('{table_name}') 
                         AND name = 'IX_{table_name}_TimeString'
                     """))
+                    
                     if result.scalar() == 0:
-                        conn.execute(text(f"""
-                            CREATE INDEX IX_{table_name}_TimeString 
-                            ON [{table_name}] (TimeString)
-                        """))
-                        print(f"✅ Created index on {table_name}.TimeString")
+                        # Step 3: Create index with error handling
+                        try:
+                            conn.execute(text(f"""
+                                CREATE INDEX IX_{table_name}_TimeString 
+                                ON [{table_name}] (TimeString)
+                                WITH (ONLINE = ON, MAXDOP = 2)  -- Reduced parallelism for stability
+                            """))
+                            print(f"✅ Created non-clustered index on {table_name}.TimeString")
+                            results[table_name] = True
+                            
+                        except SQLAlchemyError as index_error:
+                            print(f"❌ Failed to create index on {table_name}: {index_error}")
+                            
+                            # Try fallback: Create without online operation
+                            try:
+                                conn.execute(text(f"""
+                                    CREATE INDEX IX_{table_name}_TimeString 
+                                    ON [{table_name}] (TimeString)
+                                    WITH (MAXDOP = 1)  -- Single-threaded for stability
+                                """))
+                                print(f"✅ Created index (fallback method) on {table_name}.TimeString")
+                                results[table_name] = True
+                            except SQLAlchemyError as fallback_error:
+                                print(f"❌ Fallback also failed for {table_name}: {fallback_error}")
+                                results[table_name] = False
                     else:
                         print(f"✅ Index already exists on {table_name}.TimeString")
-                results[table_name] = True
+                        results[table_name] = True
+                        
             except SQLAlchemyError as e:
-                print(f"❌ Error creating index on {table_name}: {e}")
+                print(f"❌ Error processing {table_name} for indexing: {e}")
                 results[table_name] = False
         
         return results
     
+    def _check_table_health(self, table_name: str) -> Dict:
+        """Check if table is suitable for indexing"""
+        try:
+            with self.db_connection.engine.connect() as conn:
+                # Check 1: Table has data
+                count_result = conn.execute(text(f"SELECT COUNT(*) FROM [{table_name}]"))
+                row_count = count_result.scalar()
+                if row_count == 0:
+                    return {"healthy": False, "reason": "Table is empty"}
+                
+                # Check 2: TimeString column has valid data
+                valid_dates_result = conn.execute(text(f"""
+                    SELECT COUNT(*) 
+                    FROM [{table_name}] 
+                    WHERE TimeString IS NOT NULL 
+                    AND ISDATE(TimeString) = 1
+                """))
+                valid_count = valid_dates_result.scalar()
+                
+                if valid_count == 0:
+                    return {"healthy": False, "reason": "No valid TimeString values"}
+                
+                # Check 3: Check for duplicate timestamps (problematic for clustered index)
+                duplicates_result = conn.execute(text(f"""
+                    SELECT COUNT(*) 
+                    FROM (
+                        SELECT TimeString, COUNT(*) as cnt
+                        FROM [{table_name}]
+                        WHERE TimeString IS NOT NULL
+                        GROUP BY TimeString
+                        HAVING COUNT(*) > 1
+                    ) as duplicates
+                """))
+                duplicate_count = duplicates_result.scalar()
+                
+                health_status = {
+                    "healthy": True,
+                    "row_count": row_count,
+                    "valid_timestamps": valid_count,
+                    "duplicate_timestamps": duplicate_count,
+                    "valid_percentage": (valid_count / row_count) * 100
+                }
+                
+                # Warn about potential issues but don't block indexing
+                if health_status["valid_percentage"] < 80:
+                    print(f"⚠️ Warning: Only {health_status['valid_percentage']:.1f}% valid timestamps in {table_name}")
+                if duplicate_count > 0:
+                    print(f"⚠️ Warning: {duplicate_count} duplicate timestamps in {table_name}")
+                
+                return health_status
+                
+        except SQLAlchemyError as e:
+            return {"healthy": False, "reason": f"Health check failed: {e}"}
+
     def ensure_tables_ordered(self) -> Dict[str, bool]:
-        """Ensure all tables have clustered index on TimeString for physical ordering"""
+        """Enhanced table ordering with better error handling"""
         results = {}
         tables = self.get_tables_with_timestring()
         
         for table_name in tables:
             try:
-                # Check if table already has a clustered index
+                print(f"🔍 Checking clustered index for {table_name}...")
+                
+                # Skip tables with known issues
+                health_check = self._check_table_health(table_name)
+                if health_check.get("duplicate_timestamps", 0) > 0:
+                    print(f"⚠️ Skipping clustered index on {table_name} - has duplicate timestamps")
+                    results[table_name] = False
+                    continue
+                
+                # Check existing indexes
                 with self.db_connection.engine.connect() as conn:
-                    result = conn.execute(text(f"""
+                    # Check for primary key
+                    pk_result = conn.execute(text(f"""
                         SELECT COUNT(*) 
                         FROM sys.indexes 
                         WHERE object_id = OBJECT_ID('{table_name}') 
                         AND is_primary_key = 1
                     """))
-                    has_primary_key = result.scalar() > 0
-                
-                if not has_primary_key:
-                    # Check if clustered index already exists
-                    with self.db_connection.engine.connect() as conn:
-                        result = conn.execute(text(f"""
-                            SELECT COUNT(*) 
-                            FROM sys.indexes 
-                            WHERE object_id = OBJECT_ID('{table_name}') 
-                            AND name = 'IX_{table_name}_TimeString_Clustered'
-                        """))
-                        if result.scalar() == 0:
-                            # Create clustered index for physical ordering
+                    has_primary_key = pk_result.scalar() > 0
+                    
+                    if has_primary_key:
+                        print(f"⚠️ {table_name} has primary key, skipping clustered index")
+                        results[table_name] = True
+                        continue
+                    
+                    # Check for existing clustered index
+                    clustered_result = conn.execute(text(f"""
+                        SELECT COUNT(*) 
+                        FROM sys.indexes 
+                        WHERE object_id = OBJECT_ID('{table_name}') 
+                        AND name = 'IX_{table_name}_TimeString_Clustered'
+                    """))
+                    
+                    if clustered_result.scalar() == 0:
+                        try:
+                            # Create clustered index with conservative settings
                             conn.execute(text(f"""
                                 CREATE CLUSTERED INDEX IX_{table_name}_TimeString_Clustered 
                                 ON [{table_name}] (TimeString)
+                                WITH (MAXDOP = 1, SORT_IN_TEMPDB = ON)  -- Conservative settings
                             """))
                             print(f"✅ Created clustered index on {table_name}.TimeString")
-                        else:
-                            print(f"✅ Clustered index already exists on {table_name}.TimeString")
-                else:
-                    print(f"⚠️ {table_name} has primary key, skipping clustered index")
-                
-                results[table_name] = True
-                
+                            results[table_name] = True
+                            
+                        except SQLAlchemyError as e:
+                            print(f"❌ Failed to create clustered index on {table_name}: {e}")
+                            # Try non-unique clustered index as fallback
+                            try:
+                                conn.execute(text(f"""
+                                    CREATE CLUSTERED INDEX IX_{table_name}_TimeString_Clustered 
+                                    ON [{table_name}] (TimeString)
+                                    WITH (MAXDOP = 1, ALLOW_ROW_LOCKS = ON, ALLOW_PAGE_LOCKS = ON)
+                                """))
+                                print(f"✅ Created non-unique clustered index on {table_name}.TimeString")
+                                results[table_name] = True
+                            except SQLAlchemyError as fallback_error:
+                                print(f"❌ Clustered index completely failed for {table_name}: {fallback_error}")
+                                results[table_name] = False
+                    else:
+                        print(f"✅ Clustered index already exists on {table_name}.TimeString")
+                        results[table_name] = True
+                        
             except SQLAlchemyError as e:
                 print(f"❌ Error ensuring ordering for {table_name}: {e}")
                 results[table_name] = False
